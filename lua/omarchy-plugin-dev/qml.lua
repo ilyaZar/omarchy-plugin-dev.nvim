@@ -244,15 +244,129 @@ local function namespace_bridge(shell_root, cache_root)
   return root
 end
 
+local function core_quickshell_types(quickshell)
+  local types = {}
+  local core = vim.fs.joinpath(quickshell, "quickshell-core.qmltypes")
+  if vim.fn.filereadable(core) == 1 then
+    for _, line in ipairs(vim.fn.readfile(core)) do
+      local name = line:match('^%s*name:%s*"([^"]+)"')
+      if name then
+        types[name] = true
+      end
+    end
+  end
+  return types
+end
+
+-- A module needs the core Quickshell module when one of its types extends a
+-- core type such as PostReloadHook.
+local function lacks_core_dependency(module_root, core_types)
+  local typeinfo
+  for _, line in ipairs(vim.fn.readfile(vim.fs.joinpath(module_root, "qmldir"))) do
+    if line:match("^depends%s+Quickshell%s*$") then
+      return false
+    end
+    typeinfo = typeinfo or line:match("^typeinfo%s+(%S+)")
+  end
+  local types = typeinfo and vim.fs.joinpath(module_root, typeinfo)
+  if not types or vim.fn.filereadable(types) ~= 1 then
+    return false
+  end
+  for _, line in ipairs(vim.fn.readfile(types)) do
+    local prototype = line:match('^%s*prototype:%s*"([^"]+)"')
+    if prototype and core_types[prototype] then
+      return true
+    end
+  end
+  return false
+end
+
+local function mirror_module(source, target)
+  if vim.fn.mkdir(target, "p") == -1 then
+    return nil, "could not create QML module mirror at " .. target
+  end
+  for _, name in ipairs(entries(source)) do
+    local source_path = vim.fs.joinpath(source, name)
+    local target_path = vim.fs.joinpath(target, name)
+    if name == "qmldir" then
+      local lines = vim.fn.readfile(source_path)
+      lines[#lines + 1] = "depends Quickshell"
+      if vim.fn.writefile(lines, target_path) ~= 0 then
+        return nil, "could not write QML module definition to " .. target_path
+      end
+    else
+      local created, create_error = link(source_path, target_path)
+      if not created then
+        return nil, "could not link QML module file: " .. tostring(create_error)
+      end
+    end
+  end
+  return true
+end
+
+-- Some Quickshell packages omit `depends Quickshell` from submodules whose
+-- types extend core types, so qmllint and qmlls cannot resolve them (for
+-- example GlobalShortcut). Mirror those modules with the dependency added;
+-- tooling must search the mirror before the Qt directory, hence --bare.
+local function quickshell_overlay(qt_path, cache_root)
+  local quickshell = vim.fs.joinpath(qt_path, "Quickshell")
+  if vim.fn.isdirectory(quickshell) ~= 1 then
+    return nil
+  end
+  local core_types = core_quickshell_types(quickshell)
+  local modules = {}
+  for name, kind in vim.fs.dir(quickshell, { depth = 4 }) do
+    if kind == "file" and name ~= "qmldir" and vim.fs.basename(name) == "qmldir" then
+      local relative = vim.fs.dirname(name)
+      if lacks_core_dependency(vim.fs.joinpath(quickshell, relative), core_types) then
+        modules[#modules + 1] = relative
+      end
+    end
+  end
+  if #modules == 0 then
+    return nil
+  end
+  table.sort(modules)
+
+  local canonical = vim.uv.fs_realpath(qt_path) or vim.fs.normalize(qt_path)
+  local root = vim.fs.joinpath(
+    cache_root or vim.fn.stdpath("cache"),
+    "omarchy-plugin-dev",
+    "qt-overlay",
+    vim.fn.sha256(canonical):sub(1, 12)
+  )
+  if not remove_path(root) then
+    return nil, "could not reset the Quickshell module overlay at " .. root
+  end
+  for _, relative in ipairs(modules) do
+    local mirrored, mirror_error = mirror_module(
+      vim.fs.joinpath(quickshell, relative),
+      vim.fs.joinpath(root, "Quickshell", relative)
+    )
+    if not mirrored then
+      return nil, mirror_error
+    end
+  end
+  return root
+end
+
 ---@param opts? { cache_root?: string, qt_qml_queries?: string[][] }
----@return string[], string?
+---@return string[] paths, string? error, boolean? bare
 function M.import_paths(opts)
   opts = opts or {}
   local paths = {}
   local seen = {}
   local errors = {}
+  local bare = false
   local qt_path, qt_error = qt_qml_import_path(opts.qt_qml_queries)
   if qt_path then
+    local overlay, overlay_error = quickshell_overlay(qt_path, opts.cache_root)
+    if overlay then
+      add_unique(paths, seen, overlay)
+      bare = true
+    elseif overlay_error then
+      errors[#errors + 1] = overlay_error
+    end
     add_unique(paths, seen, qt_path)
   elseif qt_error then
     errors[#errors + 1] = qt_error
@@ -270,7 +384,7 @@ function M.import_paths(opts)
     end
     add_unique(paths, seen, configured)
   end
-  return paths, #errors > 0 and table.concat(errors, "; ") or nil
+  return paths, #errors > 0 and table.concat(errors, "; ") or nil, bare
 end
 
 return M

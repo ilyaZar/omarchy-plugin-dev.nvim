@@ -105,7 +105,7 @@ function M.setup()
 
   local executable = M.executable()
   local cmd = { executable or "qmlls", "--no-cmake-calls", "-E" }
-  local import_paths, import_error = require("omarchy-plugin-dev.qml").import_paths()
+  local import_paths, import_error, bare = require("omarchy-plugin-dev.qml").import_paths()
   if import_error then
     if enabled then
       vim.lsp.enable(M.name, false)
@@ -113,6 +113,9 @@ function M.setup()
     end
     vim.notify_once(import_error, vim.log.levels.ERROR, { title = "Omarchy Plugin Dev" })
     return false, import_error
+  end
+  if bare then
+    cmd[#cmd + 1] = "--bare"
   end
   for _, import_path in ipairs(import_paths) do
     vim.list_extend(cmd, { "-I", import_path })
