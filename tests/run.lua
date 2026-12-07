@@ -506,6 +506,80 @@ assert(
   discovered_qml_paths[1] == vim.fs.normalize(fake_qt_qml),
   "Qt's QML import path was not discovered"
 )
+do
+  local _, _, plain_qt_bare = require("omarchy-plugin-dev.qml").import_paths({
+    cache_root = qml_cache_root,
+    qt_qml_queries = { { fake_qmake, "-query", "QT_INSTALL_QML" } },
+  })
+  assert(not plain_qt_bare, "a Qt directory without Quickshell requested bare imports")
+
+  -- Quickshell packages can omit `depends Quickshell` from a submodule whose
+  -- types extend core types; tooling gets a mirror with the dependency added.
+  local quickshell_qt = vim.fs.joinpath(temp_root, "Quickshell Qt", "qml")
+  local quickshell_dir = vim.fs.joinpath(quickshell_qt, "Quickshell")
+  write(vim.fs.joinpath(quickshell_dir, "quickshell-core.qmltypes"), {
+    "Module {",
+    "    Component {",
+    '        name: "PostReloadHook"',
+    "    }",
+    "}",
+  })
+  local shortcuts_dir = vim.fs.joinpath(quickshell_dir, "Hyprland", "_GlobalShortcuts")
+  write(vim.fs.joinpath(shortcuts_dir, "qmldir"), {
+    "module Quickshell.Hyprland._GlobalShortcuts",
+    "typeinfo shortcuts.qmltypes",
+    "depends QtQml",
+  })
+  write(vim.fs.joinpath(shortcuts_dir, "shortcuts.qmltypes"), {
+    "Module {",
+    "    Component {",
+    '        name: "GlobalShortcut"',
+    '        prototype: "PostReloadHook"',
+    "    }",
+    "}",
+  })
+  local io_dir = vim.fs.joinpath(quickshell_dir, "Io")
+  write(vim.fs.joinpath(io_dir, "qmldir"), {
+    "module Quickshell.Io",
+    "typeinfo io.qmltypes",
+    "depends Quickshell",
+  })
+  write(vim.fs.joinpath(io_dir, "io.qmltypes"), { 'prototype: "PostReloadHook"' })
+  vim.env.FAKE_QT_QML = quickshell_qt
+  local overlay_paths, overlay_error, overlay_bare =
+    require("omarchy-plugin-dev.qml").import_paths({
+      cache_root = qml_cache_root,
+      qt_qml_queries = { { fake_qmake, "-query", "QT_INSTALL_QML" } },
+    })
+  assert(overlay_error == nil, "Quickshell overlay failed: " .. tostring(overlay_error))
+  assert(overlay_bare, "Quickshell overlay did not request bare imports")
+  assert(
+    overlay_paths[2] == vim.fs.normalize(quickshell_qt),
+    "Quickshell overlay does not precede the Qt directory"
+  )
+  local mirrored_qmldir =
+    vim.fs.joinpath(overlay_paths[1], "Quickshell", "Hyprland", "_GlobalShortcuts", "qmldir")
+  assert(
+    vim.tbl_contains(vim.fn.readfile(mirrored_qmldir), "depends Quickshell"),
+    "Quickshell overlay did not add the core dependency"
+  )
+  assert(
+    vim.uv.fs_realpath(vim.fs.joinpath(vim.fs.dirname(mirrored_qmldir), "shortcuts.qmltypes"))
+      == project.canonical(vim.fs.joinpath(shortcuts_dir, "shortcuts.qmltypes")),
+    "Quickshell overlay copied module types instead of linking them"
+  )
+  assert(
+    vim.fn.isdirectory(vim.fs.joinpath(overlay_paths[1], "Quickshell", "Io")) == 0,
+    "Quickshell overlay mirrored a module that already depends on Quickshell"
+  )
+  assert(
+    not vim.tbl_contains(
+      vim.fn.readfile(vim.fs.joinpath(shortcuts_dir, "qmldir")),
+      "depends Quickshell"
+    ),
+    "Quickshell overlay modified the installed module"
+  )
+end
 vim.env.FAKE_QT_QML = nil
 local qt_bin = vim.fs.joinpath(temp_root, "qt bin")
 local qt_probe_count = vim.fs.joinpath(temp_root, "qt probes")
